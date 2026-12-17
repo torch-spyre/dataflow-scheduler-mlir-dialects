@@ -25,6 +25,7 @@
 #include "dataflow-scheduler/Dialect/KTDF/KTDFTypes.h"
 // clang-format on
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/TypeSwitch.h>
@@ -34,6 +35,7 @@
 #include <mlir/IR/OpDefinition.h>
 #include <mlir/IR/PatternMatch.h>
 #include <mlir/IR/ValueRange.h>
+#include <mlir/Interfaces/FunctionInterfaces.h>
 #include <mlir/Interfaces/SideEffectInterfaces.h>
 
 #include <optional>
@@ -163,6 +165,64 @@ void printIndTransferTypes(OpAsmPrinter& printer, Operation* /*op*/,
     printer << "none";
   }
   printer << ", " << dir_dst_type;
+}
+
+/// Parses a list of compute-tile points: `[[0, 1], [0, 2], ...]`.
+auto parseTilePoints(OpAsmParser& parser, ArrayAttr& tiles) -> ParseResult {
+  SmallVector<Attribute> points;
+  const auto parse_point = [&]() -> ParseResult {
+    SmallVector<int64_t> coords;
+    if (parser.parseCommaSeparatedList(
+            AsmParser::Delimiter::Square, [&]() -> ParseResult {
+              return parser.parseInteger(coords.emplace_back());
+            })) {
+      return failure();
+    }
+    points.push_back(parser.getBuilder().getDenseI64ArrayAttr(coords));
+    return success();
+  };
+
+  if (parser.parseCommaSeparatedList(AsmParser::Delimiter::Square,
+                                     parse_point)) {
+    return failure();
+  }
+  tiles = parser.getBuilder().getArrayAttr(points);
+  return success();
+}
+
+void printTilePoints(OpAsmPrinter& printer, Operation* /*op*/,
+                     ArrayAttr tiles) {
+  printer << "[";
+  llvm::interleaveComma(tiles, printer, [&](Attribute point) {
+    printer << "[";
+    llvm::interleaveComma(cast<DenseI64ArrayAttr>(point).asArrayRef(), printer);
+    printer << "]";
+  });
+  printer << "]";
+}
+
+/// Parses `(producer = %p ,)? consumers = %ct`.
+auto parseMulticastEndpoints(
+    OpAsmParser& parser,
+    std::optional<OpAsmParser::UnresolvedOperand>& producer,
+    OpAsmParser::UnresolvedOperand& consumers) -> ParseResult {
+  if (succeeded(parser.parseOptionalKeyword("producer"))) {
+    producer.emplace();
+    if (parser.parseEqual() || parser.parseOperand(*producer) ||
+        parser.parseComma()) {
+      return failure();
+    }
+  }
+  return failure(parser.parseKeyword("consumers") || parser.parseEqual() ||
+                 parser.parseOperand(consumers));
+}
+
+void printMulticastEndpoints(OpAsmPrinter& printer, Operation* /*op*/,
+                             Value producer, Value consumers) {
+  if (producer) {
+    printer << "producer = " << producer << ", ";
+  }
+  printer << "consumers = " << consumers;
 }
 
 }  // namespace
@@ -616,6 +676,121 @@ void PrivateOp::getSuccessorRegions(RegionBranchPoint point,
 }
 
 //===----------------------------------------------------------------------===//
+// ConstructComputeTileGroupOp
+//===----------------------------------------------------------------------===//
+
+void ConstructComputeTileGroupOp::build(OpBuilder& builder,
+                                        OperationState& state,
+                                        ArrayRef<SmallVector<int64_t>> tiles) {
+  const auto points =
+      llvm::map_to_vector(tiles, [&](ArrayRef<int64_t> point) -> Attribute {
+        return builder.getDenseI64ArrayAttr(point);
+      });
+  build(builder, state, ComputeTileGroupType::get(builder.getContext()),
+        builder.getArrayAttr(points));
+}
+
+auto ConstructComputeTileGroupOp::getTilePoints()
+    -> SmallVector<SmallVector<int64_t>> {
+  return llvm::map_to_vector(getTiles(), [](Attribute point) {
+    return llvm::to_vector(cast<DenseI64ArrayAttr>(point).asArrayRef());
+  });
+}
+
+auto ConstructComputeTileGroupOp::contains(ArrayRef<int64_t> point) -> bool {
+  return llvm::any_of(getTiles(), [&](Attribute tile) {
+    return cast<DenseI64ArrayAttr>(tile).asArrayRef() == point;
+  });
+}
+
+auto ConstructComputeTileGroupOp::verify() -> LogicalResult {
+  if (getTiles().empty()) {
+    return emitOpError("expects at least one compute tile");
+  }
+
+  const auto rank = getRank();
+  if (rank == 0) {
+    return emitOpError("expects compute-tile points of rank at least 1");
+  }
+
+  // The kernel's compute-tile grid, if the enclosing function declares one.
+  SmallVector<int64_t> grid;
+  if (auto func = (*this)->getParentOfType<FunctionOpInterface>()) {
+    if (auto grid_attr = func->getAttrOfType<ArrayAttr>("grid")) {
+      for (Attribute dim : grid_attr) {
+        auto int_attr = dyn_cast<IntegerAttr>(dim);
+        if (!int_attr) {
+          grid.clear();
+          break;
+        }
+        grid.push_back(int_attr.getInt());
+      }
+    }
+  }
+
+  llvm::SmallDenseSet<ArrayRef<int64_t>> seen;
+  for (auto [index, tile] : llvm::enumerate(getTiles())) {
+    const auto point = cast<DenseI64ArrayAttr>(tile).asArrayRef();
+    if (static_cast<int64_t>(point.size()) != rank) {
+      return emitOpError("expects all compute-tile points to have rank ")
+             << rank << "; point #" << index << " has rank " << point.size();
+    }
+    if (!seen.insert(point).second) {
+      return emitOpError("has duplicate compute-tile point #") << index;
+    }
+    if (grid.empty()) {
+      continue;
+    }
+    if (point.size() != grid.size()) {
+      return emitOpError("compute-tile point #")
+             << index << " has rank " << point.size()
+             << ", but the grid has rank " << grid.size();
+    }
+    for (auto [dim, coord] : llvm::enumerate(point)) {
+      if (coord < 0 || coord >= grid[dim]) {
+        return emitOpError("compute-tile point #")
+               << index << " is outside the grid: coordinate " << coord
+               << " of dimension " << dim << " is not in [0, " << grid[dim]
+               << ")";
+      }
+    }
+  }
+
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// ConstructMulticastGroupOp
+//===----------------------------------------------------------------------===//
+
+auto ConstructMulticastGroupOp::verify() -> LogicalResult {
+  auto producer = getProducerTile();
+  auto consumers = getConsumerTileGroup();
+  if (!producer) {
+    return success();
+  }
+
+  if (producer.size() != 1) {
+    return emitOpError("expects a producer of exactly one compute tile; got ")
+           << producer.size();
+  }
+  if (!consumers) {
+    return success();
+  }
+
+  const auto point = producer.getTilePoint(0);
+  if (static_cast<int64_t>(point.size()) != consumers.getRank()) {
+    return emitOpError("expects the producer to have the consumers' rank (")
+           << consumers.getRank() << "); got " << point.size();
+  }
+  if (consumers.contains(point)) {
+    return emitOpError("expects the producer not to be one of the consumers");
+  }
+
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // DataTransferOp
 //===----------------------------------------------------------------------===//
 
@@ -720,6 +895,10 @@ auto DataTransferOp::verify() -> LogicalResult {
     return failure();
   }
 
+  if (hasMulticast() && !isSourceMemRef()) {
+    return emitOpError("multicast_info requires a memref source");
+  }
+
   switch (getTransferMode()) {
     case TransferMode::Copy: {
       if (!getStaticSourceSizes() || !getStaticDestSizes()) {
@@ -759,14 +938,12 @@ auto DataTransferOp::getAffineMapAttrForMemRef(Value memref) -> NamedAttribute {
 // on the final IR. The builder does not assert on construction because
 // transient IR may legitimately reference access-tile-typed values that
 // will be lowered to memrefs later in the pipeline.
-void DataTransferOp::build(OpBuilder& builder, OperationState& state,
-                           Value source, AffineMap source_map,
-                           ValueRange source_indices,
-                           ArrayRef<OpFoldResult> source_sizes,
-                           Value destination, AffineMap dest_map,
-                           ValueRange dest_indices,
-                           ArrayRef<OpFoldResult> dest_sizes,
-                           TransferMode transfer_mode) {
+void DataTransferOp::build(
+    OpBuilder& builder, OperationState& state, Value source,
+    AffineMap source_map, ValueRange source_indices,
+    ArrayRef<OpFoldResult> source_sizes, Value destination, AffineMap dest_map,
+    ValueRange dest_indices, ArrayRef<OpFoldResult> dest_sizes,
+    TransferMode transfer_mode, ValueRange multicast_info) {
   SmallVector<Value> dynamic_source_sizes;
   SmallVector<int64_t> static_source_sizes;
   dispatchIndexOpFoldResults(source_sizes, dynamic_source_sizes,
@@ -777,7 +954,7 @@ void DataTransferOp::build(OpBuilder& builder, OperationState& state,
   dispatchIndexOpFoldResults(dest_sizes, dynamic_dest_sizes, static_dest_sizes);
 
   build(builder, state, source, source_indices, dynamic_source_sizes,
-        destination, dest_indices, dynamic_dest_sizes,
+        destination, dest_indices, dynamic_dest_sizes, multicast_info,
         builder.getDenseI64ArrayAttr(static_source_sizes),
         builder.getDenseI64ArrayAttr(static_dest_sizes),
         source_map ? AffineMapAttr::get(source_map) : AffineMapAttr(),
@@ -792,7 +969,8 @@ void DataTransferOp::build(OpBuilder& builder, OperationState& state,
                            ArrayRef<int64_t> source_sizes, Value destination,
                            AffineMap dest_map, ValueRange dest_indices,
                            ArrayRef<int64_t> dest_sizes,
-                           TransferMode transfer_mode) {
+                           TransferMode transfer_mode,
+                           ValueRange multicast_info) {
   const auto source_size_values =
       llvm::map_to_vector(source_sizes, [&](int64_t value) -> OpFoldResult {
         return builder.getI64IntegerAttr(value);
@@ -803,7 +981,8 @@ void DataTransferOp::build(OpBuilder& builder, OperationState& state,
       });
 
   build(builder, state, source, source_map, source_indices, source_size_values,
-        destination, dest_map, dest_indices, dest_size_values, transfer_mode);
+        destination, dest_map, dest_indices, dest_size_values, transfer_mode,
+        multicast_info);
 }
 
 void DataTransferOp::getEffects(

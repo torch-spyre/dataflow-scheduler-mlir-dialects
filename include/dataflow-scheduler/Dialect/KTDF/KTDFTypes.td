@@ -135,4 +135,65 @@ def KTDF_FifoSlotType : KTDF_Type<"FifoSlot", "fifo.slot"> {
   }];
 }
 
+//===----------------------------------------------------------------------===//
+// ComputeTileGroupType
+//===----------------------------------------------------------------------===//
+
+def KTDF_ComputeTileGroupType
+    : KTDF_Type<"ComputeTileGroup", "compute_tile_group"> {
+  let summary = "A set of compute-tile grid points";
+  let description = [{
+    Syntax:
+
+    ```
+    compute-tile-group-type ::= `compute_tile_group`
+    ```
+
+    The value of a set of compute tiles, given as points of the kernel's
+    compute-tile grid. The type has no parameters: the set itself is held by
+    the defining `ktdf.construct_compute_tile_group` op, so values of
+    different sets have the same type.
+
+    Example:
+
+    ```mlir
+    %g = ktdf.construct_compute_tile_group<[[0, 0], [0, 1]]> : !ktdf.compute_tile_group
+    ```
+  }];
+
+  let parameters = (ins);
+
+  let assemblyFormat = "";
+}
+
+//===----------------------------------------------------------------------===//
+// MulticastGroupType
+//===----------------------------------------------------------------------===//
+
+def KTDF_MulticastGroupType : KTDF_Type<"MulticastGroup", "multicast_group"> {
+  let summary = "A declarative multicast relationship (producer -> consumers)";
+  let description = [{
+    Syntax:
+
+    ```
+    multicast-group-type ::= `multicast_group`
+    ```
+
+    The value of a multicast group: one source delivered to a set of consumer
+    compute tiles. The group is described by its defining op
+    (`ktdf.construct_multicast_group`); the type has no parameters, so the
+    `multicast_info` operand list of a transfer is type-homogeneous.
+
+    Example:
+
+    ```mlir
+    %mc = ktdf.construct_multicast_group<consumers = %ct> : !ktdf.multicast_group
+    ```
+  }];
+
+  let parameters = (ins);
+
+  let assemblyFormat = "";
+}
+
 #endif // DATAFLOW_SCHEDULER_DIALECT_KTDF_KTDFTYPES_TD

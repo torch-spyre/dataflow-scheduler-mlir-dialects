@@ -329,6 +329,140 @@ def KTDF_CreateTokenOp : KTDF_Op<"create_token", [Pure]> {
 }
 
 //===----------------------------------------------------------------------===//
+// Multicast Operations
+//===----------------------------------------------------------------------===//
+
+def KTDF_TilePointArrayAttr
+    : TypedArrayAttrBase<DenseI64ArrayAttr, "array of compute-tile points">;
+
+def KTDF_ConstructComputeTileGroupOp
+    : KTDF_Op<"construct_compute_tile_group", [Pure]> {
+  let summary = "Construct a set of compute tiles";
+  let description = [{
+    The `ktdf.construct_compute_tile_group` operation creates a value naming a
+    set of compute tiles, each given as a point of the compute-tile grid.
+
+    Constraints:
+    - the set is non-empty;
+    - every point has the same rank (at least 1);
+    - there are no duplicate points;
+    - if the enclosing function has a `grid` attribute, every point has the
+      grid's rank and lies inside the grid.
+
+    Identical sets are the same set, so the op is `Pure` and CSE-able.
+
+    Example:
+
+    ```mlir
+    %g = ktdf.construct_compute_tile_group<[[0, 0], [0, 1], [0, 2]]> : !ktdf.compute_tile_group
+    ```
+  }];
+
+  let arguments = (ins KTDF_TilePointArrayAttr:$tiles);
+  let results = (outs KTDF_ComputeTileGroupType:$result);
+
+  let assemblyFormat = [{
+    `<` custom<TilePoints>($tiles) `>` attr-dict `:` type($result)
+  }];
+
+  let hasVerifier = 1;
+
+  let builders = [
+    OpBuilder<(ins "ArrayRef<SmallVector<int64_t>>":$tiles)>
+  ];
+
+  let extraClassDeclaration = [{
+    /// Returns the points of the set, in IR order.
+    SmallVector<SmallVector<int64_t>> getTilePoints();
+
+    /// Returns the `index`-th point of the set.
+    ArrayRef<int64_t> getTilePoint(unsigned index) {
+      return llvm::cast<DenseI64ArrayAttr>(getTiles()[index]).asArrayRef();
+    }
+
+    /// Returns true if @p point is in the set.
+    bool contains(ArrayRef<int64_t> point);
+
+    /// Returns the rank of the points of the set.
+    int64_t getRank() { return getTilePoint(0).size(); }
+
+    /// Returns the number of points in the set.
+    unsigned size() { return getTiles().size(); }
+  }];
+}
+
+def KTDF_ConstructMulticastGroupOp
+    : KTDF_Op<"construct_multicast_group", [Pure]> {
+  let summary = "Construct a multicast group (producer -> consumers)";
+  let description = [{
+    The `ktdf.construct_multicast_group` operation declares a multicast
+    relationship: one source delivered to every compute tile of `consumers`.
+
+    The producer is optional:
+    - without a producer, the group is **memory-to-core**: the data comes from
+      memory;
+    - with a producer, a compute-tile group of exactly one tile, the group is
+      **core-to-core**: the data comes from that tile.
+
+    Constraints (checked when the operands are defined by
+    `ktdf.construct_compute_tile_group`):
+    - the producer has exactly one tile, of the same rank as the consumers,
+      and is not one of the consumers.
+
+    A group with a single consumer is legal.
+
+    Example:
+
+    ```mlir
+    // memory-to-core
+    %mc0 = ktdf.construct_multicast_group<consumers = %ct> : !ktdf.multicast_group
+    // core-to-core
+    %mc1 = ktdf.construct_multicast_group<producer = %p, consumers = %ct> : !ktdf.multicast_group
+    ```
+  }];
+
+  let arguments = (ins
+    Optional<KTDF_ComputeTileGroupType>:$producer,
+    KTDF_ComputeTileGroupType:$consumers
+  );
+  let results = (outs KTDF_MulticastGroupType:$result);
+
+  let assemblyFormat = [{
+    `<` custom<MulticastEndpoints>($producer, $consumers) `>`
+    attr-dict `:` type($result)
+  }];
+
+  let hasVerifier = 1;
+
+  let builders = [
+    // Memory-to-core group (no producer).
+    OpBuilder<(ins "Value":$consumers), [{
+      build($_builder, $_state,
+        MulticastGroupType::get($_builder.getContext()), Value{}, consumers);
+    }]>
+  ];
+
+  let extraClassDeclaration = [{
+    /// Returns true if the group has no producer: its data comes from memory.
+    bool isMemoryToComputeTile() { return !getProducer(); }
+
+    /// Returns the op defining the single-tile producer, or null if there is
+    /// no producer or it is not defined by a construct_compute_tile_group.
+    ConstructComputeTileGroupOp getProducerTile() {
+      if (!getProducer())
+        return {};
+      return getProducer().getDefiningOp<ConstructComputeTileGroupOp>();
+    }
+
+    /// Returns the op defining the consumer set, or null if it is not defined
+    /// by a construct_compute_tile_group.
+    ConstructComputeTileGroupOp getConsumerTileGroup() {
+      return getConsumers().getDefiningOp<ConstructComputeTileGroupOp>();
+    }
+  }];
+}
+
+//===----------------------------------------------------------------------===//
 // Tile Size Operations
 //===----------------------------------------------------------------------===//
 
@@ -662,6 +796,7 @@ def KTDF_DataTransferOp : KTDF_Op<"data_transfer", [
                          (`size` `[` ssa-use-list `]`)?
                          `to` ssa-value (`[` ssa-use-list `]`)?
                          (`size` `[` ssa-use-list `]`)?
+                         (`multicast_info` `=` `[` ssa-use-list `]`)?
                          `:` type(source) `,` type(destination)
     ```
 
@@ -691,6 +826,21 @@ def KTDF_DataTransferOp : KTDF_Op<"data_transfer", [
     - Source and destination types must be compatible (same element type)
     - For FIFO transfers, the size must not exceed the FIFO slot capacity constraints
     - Indices and sizes are used to specify the exact region being transferred
+
+    ## Multicast
+
+    The optional `multicast_info` operands are `!ktdf.multicast_group` values.
+    They state that the transfer is a multicast: the tiles of each group read
+    the same source (same address and shape) and receive it in one multicast
+    transfer. Each tile's destination may differ. A transfer may list several
+    groups; which group a tile uses is resolved during lowering. Multicast is
+    only allowed when the source is a memref.
+
+    ```mlir
+    ktdf.data_transfer from %A[%m, %n] size [1, 64] to %l1_A[%c0] size [64]
+      multicast_info = [%mc0, %mc1]
+      : memref<1x64xf16, "DDR">, memref<64xf16, "L1">
+    ```
   }];
 
   let arguments = (ins
@@ -700,6 +850,7 @@ def KTDF_DataTransferOp : KTDF_Op<"data_transfer", [
     AnyTypeOf<[AnyMemRef, KTDF_FifoSlotType]>:$destination,
     Variadic<Index>:$dest_indices,
     Variadic<Index>:$dest_sizes,
+    Variadic<KTDF_MulticastGroupType>:$multicast_info,
     OptionalAttr<DenseI64ArrayAttr>:$static_source_sizes,
     OptionalAttr<DenseI64ArrayAttr>:$static_dest_sizes,
     OptionalAttr<AffineMapAttr>:$source_map,
@@ -710,8 +861,9 @@ def KTDF_DataTransferOp : KTDF_Op<"data_transfer", [
   let hasVerifier = 1;
 
   let assemblyFormat = [{
-    `from` custom<CellOrSlot>($source, $source_indices, $source_map, $source_sizes, $static_source_sizes) 
+    `from` custom<CellOrSlot>($source, $source_indices, $source_map, $source_sizes, $static_source_sizes)
     `to` custom<CellOrSlot>($destination, $dest_indices, $dest_map, $dest_sizes, $static_dest_sizes)
+    (`multicast_info` `=` `[` $multicast_info^ `]`)?
     attr-dict `:` type($source) `,` type($destination)
   }];
 
@@ -722,24 +874,39 @@ def KTDF_DataTransferOp : KTDF_Op<"data_transfer", [
       "Value":$destination, "AffineMap":$dest_map,
       "ValueRange":$dest_indices,
       "ArrayRef<OpFoldResult>":$dest_sizes,
-      CArg<"TransferMode", "TransferMode::Copy">:$transfer_mode)>,
+      CArg<"TransferMode", "TransferMode::Copy">:$transfer_mode,
+      CArg<"ValueRange", "{}">:$multicast_info)>,
     OpBuilder<(ins "Value":$source, "AffineMap":$source_map,
       "ValueRange":$source_indices,
       "ArrayRef<int64_t>":$source_sizes,
       "Value":$destination, "AffineMap":$dest_map,
       "ValueRange":$dest_indices,
       "ArrayRef<int64_t>":$dest_sizes,
-      CArg<"TransferMode", "TransferMode::Copy">:$transfer_mode)>,
-    OpBuilder<(ins "Value":$source, "Value":$destination, 
-      CArg<"TransferMode", "TransferMode::Copy">:$transfer_mode), [{
-      build($_builder, $_state, 
+      CArg<"TransferMode", "TransferMode::Copy">:$transfer_mode,
+      CArg<"ValueRange", "{}">:$multicast_info)>,
+    OpBuilder<(ins "Value":$source, "Value":$destination,
+      CArg<"TransferMode", "TransferMode::Copy">:$transfer_mode,
+      CArg<"ValueRange", "{}">:$multicast_info), [{
+      build($_builder, $_state,
         source, AffineMap{}, ValueRange{}, ArrayRef<int64_t>{},
-        destination, AffineMap{}, ValueRange{}, ArrayRef<int64_t>{}, 
-        transfer_mode);
+        destination, AffineMap{}, ValueRange{}, ArrayRef<int64_t>{},
+        transfer_mode, multicast_info);
     }]>
   ];
 
   let extraClassDeclaration = [{
+    /// Returns true if this transfer carries at least one multicast group.
+    bool hasMulticast() { return !getMulticastInfo().empty(); }
+
+    /// Returns the multicast groups of this transfer (empty if none).
+    ::mlir::OperandRange getMulticastGroups() { return getMulticastInfo(); }
+
+    /// Replaces the multicast groups of this transfer, updating the operand
+    /// segment sizes. Pass an empty range to drop multicast.
+    void setMulticastInfo(::mlir::ValueRange groups) {
+      getMulticastInfoMutable().assign(groups);
+    }
+
     /// Returns true if the source is a memref
     bool isSourceMemRef() {
       return llvm::isa<mlir::MemRefType>(getSource().getType());

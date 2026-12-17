@@ -22,6 +22,7 @@ add_dataflow_scheduler_dialects_library(DataflowSchedulerDialectsKTDFDialect
   LINK_MLIR_LIBS
     MLIRArithDialect
     MLIRControlFlowInterfaces
+    MLIRFunctionInterfaces
     MLIRLoopLikeInterface
     MLIRSideEffectInterfaces
     MLIRDestinationStyleOpInterface
